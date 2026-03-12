@@ -1,0 +1,14 @@
+MetaTrader5
+pandas
+numpy
+ta
+tensorflow
+keras
+xgboost
+scikit-learn
+requests
+schedule
+python-dotenv
+joblib
+fastapi
+uvicorn[standard]
