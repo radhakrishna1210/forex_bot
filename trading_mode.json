@@ -1,0 +1,24 @@
+{
+  "trading_pairs": [
+    "XAUUSD"
+  ],
+  "max_open_trades": 5,
+  "max_daily_loss_pct": 3.0,
+  "max_loss_streak": 4,
+  "paper_mode": false,
+  "mode": "INTRADAY",
+  "description": "Trend-pullback entries, same-day trades on M15 (validated on XAUUSD)",
+  "timeframe": "M15",
+  "timeframe_minutes": 15,
+  "signal_model": "pullback",
+  "atr_sl_multiplier": 1.0,
+  "atr_tp_multiplier": 1.0,
+  "max_bars_open": 32,
+  "risk_per_trade_pct": 0.5,
+  "signal_frequency": "every_15min",
+  "trades_per_day": "2-5",
+  "stochastic_window": 14,
+  "stoch_pullback_threshold": 30,
+  "target_win_rate": "52-56% (measured out-of-sample)",
+  "target_accuracy": "52-56% (measured out-of-sample)"
+}
