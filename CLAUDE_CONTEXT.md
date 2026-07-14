@@ -209,12 +209,11 @@ All on EURUSD H1, 3 years, $10,000 start, 1% risk/trade:
 
 ## 8. Suggested Next Steps
 
-1. **Apply ATR filter to `main.py`** — add `atr_ma` column in `fetch_candles()` and gate `generate_signal()` the same way as backtest
-2. **Sync TP multiplier**: update `config.py` `ATR_TP_MULTIPLIER=2.5` to match backtest
-3. **Fix `strategy/signal_engine.py`** — fix imports and column names to use `add_indicators` columns
-4. **Add trade close monitoring** — main.py currently only opens trades; need a loop to check SL/TP hits and call `risk_mgr.record_close()`
-5. **Test on GBPUSD and XAUUSD** — run backtest on other pairs in `TRADING_PAIRS`
-6. **Run in paper mode live** — set `PAPER_MODE=True`, run `main.py`, monitor Telegram for signal quality
+1. **Install FastAPI deps**: `pip install fastapi uvicorn[standard]`
+2. **Start API**: `python api_server.py` → serves on http://localhost:8000
+3. **Start frontend**: `cd dashboard-ui && npm start` → http://localhost:3000
+4. **Run the bot**: `python main.py` (in separate terminal)
+5. **Run backtest on all pairs**: `python backtest.py --all`
 
 ---
 

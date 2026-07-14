@@ -48,35 +48,57 @@ ATR_VOL_BARS  = 50        # ATR must be above its N-bar average (trending filter
 
 # ── 1. Fetch 3 years of H1 data from MT5 ─────────────────────────────────────
 
-def fetch_data(symbol: str) -> pd.DataFrame:
-    if not mt5.initialize():
-        print(f"mt5.initialize() failed: {mt5.last_error()}")
-        sys.exit(1)
+def _load_csv_fallback(symbol: str) -> pd.DataFrame:
+    """Try to load a local CSV for the symbol from the data/ folder."""
+    data_dir = ROOT / "data"
+    # Look for any CSV containing the symbol name, prefer more bars
+    candidates = sorted(data_dir.glob(f"{symbol}_H1_*.csv"), reverse=True)
+    if not candidates:
+        # Also try without bar count suffix
+        candidates = list(data_dir.glob(f"{symbol}*.csv"))
+    if not candidates:
+        return pd.DataFrame()
 
-    date_to   = datetime.now(timezone.utc)
-    date_from = date_to - timedelta(days=YEARS * 365)
-
-    print(f"Fetching {symbol} H1  {date_from:%Y-%m-%d} -> {date_to:%Y-%m-%d} ...")
-
-    if not mt5.symbol_select(symbol, True):
-        print(f"Symbol '{symbol}' not available in Market Watch.")
-        mt5.shutdown()
-        sys.exit(1)
-
-    rates = mt5.copy_rates_range(symbol, TIMEFRAME, date_from, date_to)
-    mt5.shutdown()
-
-    if rates is None or len(rates) == 0:
-        print("No data returned from MT5.")
-        sys.exit(1)
-
-    df = pd.DataFrame(rates)
-    df["time"] = pd.to_datetime(df["time"], unit="s")
-    df = df[["time", "open", "high", "low", "close", "tick_volume"]].rename(
-        columns={"tick_volume": "volume"}
-    )
+    csv_path = candidates[0]
+    print(f"  -> Loading from CSV: {csv_path.name}")
+    df = pd.read_csv(csv_path, parse_dates=["time"])
     df.set_index("time", inplace=True)
-    print(f"  -> {len(df):,} candles loaded.")
+    # Keep only the columns we need
+    df = df[["open", "high", "low", "close", "volume"]]
+    return df
+
+
+def fetch_data(symbol: str) -> pd.DataFrame:
+    # Try MT5 first
+    if mt5.initialize():
+        date_to   = datetime.now(timezone.utc)
+        date_from = date_to - timedelta(days=YEARS * 365)
+
+        print(f"Fetching {symbol} H1  {date_from:%Y-%m-%d} -> {date_to:%Y-%m-%d} ...")
+
+        if mt5.symbol_select(symbol, True):
+            rates = mt5.copy_rates_range(symbol, TIMEFRAME, date_from, date_to)
+            mt5.shutdown()
+
+            if rates is not None and len(rates) > 0:
+                df = pd.DataFrame(rates)
+                df["time"] = pd.to_datetime(df["time"], unit="s")
+                df = df[["time", "open", "high", "low", "close", "tick_volume"]].rename(
+                    columns={"tick_volume": "volume"}
+                )
+                df.set_index("time", inplace=True)
+                print(f"  -> {len(df):,} candles loaded from MT5.")
+                return df
+        mt5.shutdown()
+
+    # MT5 unavailable (weekend / offline) — fall back to local CSV
+    print(f"MT5 unavailable — trying local CSV for {symbol} ...")
+    df = _load_csv_fallback(symbol)
+    if df.empty:
+        print(f"No CSV found for {symbol} in data/. Cannot run backtest.")
+        sys.exit(1)
+
+    print(f"  -> {len(df):,} candles loaded from CSV.")
     return df
 
 

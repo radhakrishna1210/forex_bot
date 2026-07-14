@@ -10,6 +10,7 @@ Never crashes. All errors are caught, logged, and sent to Telegram.
 """
 
 import csv
+import json
 import logging
 import time
 import traceback
@@ -22,9 +23,13 @@ import MetaTrader5 as mt5
 
 from config import Config
 from data.indicators import add_indicators
+from data.intraday_indicators import add_intraday_indicators
 from strategy.risk_manager import RiskManager, TradeProposal
+from strategy.signal_models import generate_signal
 from execution.broker_api import get_balance, place_order, get_open_trades, get_trade_profit
 from alerts.telegram_bot import TelegramBot
+from strategy.news_sentiment import get_news_signal
+from mode_config import get_current_mode, get_mode_config, initialize_mode_system
 
 # ── Logging ──────────────────────────────────────────────────────────────────
 
@@ -71,6 +76,23 @@ def _log_trade_csv(
             "ticket"     : ticket,
             "mode"       : mode,
         })
+
+
+# ── Dashboard status (for API) ──────────────────────────────────────────────
+
+def _write_bot_status(last_signal: str = "—", open_trades: int = 0, daily_pnl: float = 0.0):
+    """Write bot status to file for API dashboard."""
+    try:
+        status = {
+            "status": "Running",
+            "last_signal": last_signal,
+            "open_trades": open_trades,
+            "daily_pnl": round(daily_pnl, 2),
+        }
+        with open("bot_status.json", "w") as f:
+            json.dump(status, f)
+    except Exception as exc:
+        logger.warning(f"Could not write bot status: {exc}")
 
 
 # ── MT5 timeframe mapping ───────────────────────────────────────────────────
@@ -168,12 +190,16 @@ def fetch_candles(symbol: str, timeframe_str: str, n_bars: int = 300) -> pd.Data
 
 
 # ── Signal generation ────────────────────────────────────────────────────────
-# Uses the real column names produced by data/indicators.py:
-#   EMA_20, EMA_50, RSI_14, MACDh_12_26_9, ATR_14, BBL_20_2.0, BBU_20_2.0
+# Uses mode-aware signal generator from strategy/signal_models.py
+# Automatically selects SWING or INTRADAY model based on current mode
 
-def generate_signal(df: pd.DataFrame, pair: str, atr_vol_bars: int = 50) -> dict:
+def generate_mode_aware_signal(df: pd.DataFrame, pair: str, mode: str = "SWING") -> dict:
     """
-    TA-based signal generator.
+    Mode-aware signal generator.
+
+    Selects correct signal model based on trading mode.
+    - SWING: Trend-following (4-voter system)
+    - INTRADAY: Fast reversals (Stochastic, CCI, Momentum, Volume)
 
     Returns
     -------
@@ -183,85 +209,21 @@ def generate_signal(df: pd.DataFrame, pair: str, atr_vol_bars: int = 50) -> dict
         "atr"        : ATR_14 value for SL/TP,
         "confidence" : 0-100 score,
         "pair"       : symbol,
+        "mode"       : trading mode used,
     }
     """
+    # Add standard indicators
     df = add_indicators(df)
+
+    # For INTRADAY, add fast indicators
+    if mode == "INTRADAY":
+        df = add_intraday_indicators(df)
+
     if len(df) < 5:
-        return {"action": "HOLD", "pair": pair}
+        return {"action": "HOLD", "pair": pair, "mode": mode}
 
-    # ATR volatility filter — only trade in trending/volatile markets
-    df["atr_ma"] = df["ATR_14"].rolling(atr_vol_bars).mean()
-    last = df.iloc[-1]
-    prev = df.iloc[-2]
-
-    atr_ma = last.get("atr_ma") if hasattr(last, "get") else last["atr_ma"]
-    if pd.isna(atr_ma) or float(last["ATR_14"]) <= float(atr_ma):
-        logger.info(f"{pair}: ATR filter blocked (ranging/choppy market)")
-        return {"action": "HOLD", "pair": pair}
-
-    votes = []
-
-    # 1. EMA crossover (EMA_20 vs EMA_50)
-    if prev["EMA_20"] <= prev["EMA_50"] and last["EMA_20"] > last["EMA_50"]:
-        votes.append("BUY")
-    elif prev["EMA_20"] >= prev["EMA_50"] and last["EMA_20"] < last["EMA_50"]:
-        votes.append("SELL")
-    else:
-        votes.append("HOLD")
-
-    # 2. RSI
-    rsi = last["RSI_14"]
-    if rsi < 35:
-        votes.append("BUY")
-    elif rsi > 65:
-        votes.append("SELL")
-    else:
-        votes.append("HOLD")
-
-    # 3. MACD histogram crossover
-    if prev["MACDh_12_26_9"] <= 0 and last["MACDh_12_26_9"] > 0:
-        votes.append("BUY")
-    elif prev["MACDh_12_26_9"] >= 0 and last["MACDh_12_26_9"] < 0:
-        votes.append("SELL")
-    else:
-        votes.append("HOLD")
-
-    # 4. Trend filter (EMA alignment)
-    if last["uptrend"] == 1:
-        votes.append("BUY")
-    elif last["downtrend"] == 1:
-        votes.append("SELL")
-    else:
-        votes.append("HOLD")
-
-    # Score: +1 per BUY, -1 per SELL, 0 per HOLD
-    score_map = {"BUY": 1, "SELL": -1, "HOLD": 0}
-    score = sum(score_map[v] for v in votes)
-    n = len(votes)
-
-    if score >= 2:
-        action = "BUY"
-    elif score <= -2:
-        action = "SELL"
-    else:
-        action = "HOLD"
-
-    # Confidence = how many votes agree with the final action, as %
-    agree = sum(1 for v in votes if v == action) if action != "HOLD" else 0
-    confidence = (agree / n) * 100 if n > 0 else 0
-
-    logger.info(
-        f"{pair} signal: {action} | votes={votes} score={score} "
-        f"confidence={confidence:.0f}% | RSI={rsi:.1f}"
-    )
-
-    return {
-        "action"     : action,
-        "close"      : float(last["close"]),
-        "atr"        : float(last["ATR_14"]),
-        "confidence" : confidence,
-        "pair"       : pair,
-    }
+    # Use mode-aware signal generator
+    return generate_signal(df, pair, mode)
 
 
 # ── Process one pair ─────────────────────────────────────────────────────────
@@ -279,14 +241,37 @@ def process_pair(
         logger.warning(f"{symbol}: no data, skipping.")
         return
 
-    # 2. Generate signal
-    sig = generate_signal(df, symbol, atr_vol_bars=config.ATR_VOL_BARS)
+    # 2. Generate signal (mode-aware: SWING or INTRADAY)
+    mode = get_current_mode()
+    sig = generate_mode_aware_signal(df, symbol, mode=mode)
     action = sig["action"]
 
     if action == "HOLD":
         return
 
-    # 3. Skip if already have same direction open
+    # 3. News sentiment check (5th voter — Gemini AI)
+    if _config.FINNHUB_API_KEY and _config.GEMINI_API_KEY:
+        news = get_news_signal(symbol, _config.FINNHUB_API_KEY, _config.GEMINI_API_KEY)
+
+        if news["blocked"]:
+            logger.info(f"{symbol}: Trade blocked by news — {news['reason']}")
+            return
+
+        news_action = news["action"]
+        # Veto: if Gemini strongly disagrees with TA signal, skip
+        if news_action not in ("HOLD", action) and news["confidence"] >= 65:
+            logger.info(
+                f"{symbol}: News veto — TA says {action} but Gemini says "
+                f"{news_action} ({news['confidence']:.0f}%) — skipping"
+            )
+            return
+
+        logger.info(
+            f"{symbol}: News confirms {action} — "
+            f"Gemini: {news_action} ({news['confidence']:.0f}%) | {news['reason']}"
+        )
+
+    # 4. Skip if already have same direction open
     open_trades = get_open_trades(symbol)
     for t in open_trades:
         direction = "BUY" if t.get("type", -1) == 0 else "SELL"
@@ -294,7 +279,7 @@ def process_pair(
             logger.info(f"{symbol}: {action} already open, skipping.")
             return
 
-    # 4. Compute SL / TP from ATR, using config multipliers
+    # 5. Compute SL / TP from ATR, using config multipliers
     entry = sig["close"]
     atr_val = sig["atr"]
     sl, tp = RiskManager.calc_sl_tp(
@@ -374,7 +359,7 @@ def process_pair(
     )
 
     logger.info(
-        f"[{trade_mode}] TRADE | {action} {proposal.lot_size} {symbol} "
+        f"[{trade_mode}] [{mode}] TRADE | {action} {proposal.lot_size} {symbol} "
         f"@ {fill_price} | SL={sl} TP={tp} | ticket #{ticket}"
     )
 
@@ -498,6 +483,17 @@ def trading_cycle():
             except Exception:
                 pass
 
+    # Update dashboard status
+    try:
+        open_count = len(_paper_trades) if _config.PAPER_MODE else len(_open_tickets)
+        _write_bot_status(
+            last_signal="—",  # Could track this more precisely
+            open_trades=open_count,
+            daily_pnl=_daily_pnl,
+        )
+    except Exception as exc:
+        logger.warning(f"Could not update bot status: {exc}")
+
     logger.info("=== Trading cycle complete ===")
 
 
@@ -535,13 +531,18 @@ def daily_summary():
 def main():
     global _config, _risk_mgr, _telegram
 
+    # ── 0. Initialize mode system ────────────────────────────────────────────
+    initialize_mode_system("SWING")  # Default to SWING, loads from trading_mode.json if exists
+    current_mode = get_current_mode()
+    logger.info(f"Trading mode: {current_mode}")
+
     _config   = Config()
     _risk_mgr = RiskManager(_config)
     _telegram = TelegramBot(_config.TELEGRAM_BOT_TOKEN, _config.TELEGRAM_CHAT_ID)
 
     # ── 1. Connect to MT5 ────────────────────────────────────────────────────
     mode_label = "PAPER MODE (no real orders)" if _config.PAPER_MODE else "LIVE MODE"
-    logger.info(f"Forex Bot starting... [{mode_label}]")
+    logger.info(f"Forex Bot starting... [{mode_label}] [{current_mode} Mode]")
 
     if not connect_mt5(_config):
         logger.error("Could not connect to MT5. Exiting.")
